@@ -1,0 +1,32 @@
+# Local workbooks and batch output
+*.xlsx
+*.xls
+*.xlsm
+*.xlsb
+*.csv
+*.tsv
+*.ods
+*_按行拆分*/
+.分批-*/
+验证记录/
+样本/
+人工验收/
+
+# Python and build output
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+.pytest_cache/
+build/
+dist/
+*.spec
+*.exe
+*.log
+*.zip
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
