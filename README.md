@@ -2,6 +2,10 @@
 
 [![Windows 自动化测试](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/actions/workflows/tests.yml) · [MIT 许可](LICENSE) · Windows 桌面工具 · v1.0.2
 
+**[⬇ 下载 Windows 64 位 EXE（v1.0.2，约 13 MB）](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/releases/download/v1.0.2/Excel-Row-Splitter-v1.0.2.exe)** · [版本说明与 SHA-256 校验值](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/releases/tag/v1.0.2)
+
+Windows 11 x64 用户下载后双击即可，无需安装 Python、开发工具或 Excel。程序未签名，Windows 可能提示发布者未知。企业设备请遵守本单位的软件使用规定。
+
 **批量导入系统一次只收 5,000 条，手里却有 10,003 条订单？** 选好文件，填每份条数，选 Excel 或 CSV。工具按原顺序分批，每份都带上表头，看文件名就知道这一批从第几条到第几条。
 
 [三步上手](#三步上手) · [选择输出格式](#选择输出格式) · [使用边界](#使用边界) · [运行与打包](#运行与打包)
@@ -64,7 +68,7 @@
 
 ## 运行与打包
 
-本仓库提供源码。开发环境使用 Windows、Python 3.13（含 Tkinter）和 openpyxl 3.1.5。在项目根目录运行以下 PowerShell 命令。
+使用上方 EXE 的用户可以跳过本节。开发环境使用 Windows、Python 3.13（含 Tkinter）和 openpyxl 3.1.5。在项目根目录运行以下 PowerShell 命令。
 
 ```powershell
 python -m venv .venv
