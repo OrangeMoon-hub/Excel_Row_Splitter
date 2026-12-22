@@ -1,14 +1,16 @@
 # Excel Row Splitter · 按行数拆分
 
-[![Windows 自动化测试](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/actions/workflows/tests.yml) · [MIT 许可](LICENSE) · Windows 桌面工具 · v1.0.2
+[![Windows 自动化测试](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/actions/workflows/tests.yml) · [MIT 许可](LICENSE) · Windows 桌面工具 · v1.0.3 验收版
+
+**v1.0.3 新增 Unicode 文本（.txt）批量导出。** 下方公开下载仍为 v1.0.2，只支持输出 Excel 和 CSV。
 
 **[⬇ 下载 Windows 64 位 EXE（v1.0.2，约 13 MB）](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/releases/download/v1.0.2/Excel-Row-Splitter-v1.0.2.exe)** · [版本说明与 SHA-256 校验值](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/releases/tag/v1.0.2)
 
 Windows 11 x64 用户下载后双击即可，无需安装 Python、开发工具或 Excel。程序未签名，Windows 可能提示发布者未知。企业设备请遵守本单位的软件使用规定。
 
-**批量导入系统一次只收 5,000 条，手里却有 10,003 条订单？** 选好文件，填每份条数，选 Excel 或 CSV。工具按原顺序分批，每份都带上表头，看文件名就知道这一批从第几条到第几条。
+**批量导入系统一次只收 5,000 条，手里却有 10,003 条订单？** 选好文件，填每份条数，选 Excel、CSV 或 Unicode 文本。工具按原顺序分批，每份都带上表头，看文件名就知道这一批从第几条到第几条。
 
-[三步上手](#三步上手) · [选择输出格式](#选择输出格式) · [使用边界](#使用边界) · [运行与打包](#运行与打包)
+[三步上手](#三步上手) · [正在核对什么](#正在核对什么) · [选择输出格式](#选择输出格式) · [使用边界](#使用边界) · [运行与打包](#运行与打包)
 
 ## 拆完是什么样
 
@@ -40,9 +42,23 @@ Windows 11 x64 用户下载后双击即可，无需安装 Python、开发工具�
 
 - **不用手动复制粘贴。** 明细按原顺序分批，整行为空或只有空格时跳过。零值、布尔值、公式行都计入。CSV 字段中的逗号、引号和换行按 CSV 规则处理。
 - **先看数量，再写文件。** 例如 8 条明细、每份 3 条，预览会显示 3 份，最后一份 2 条。中间有空行也会得到 `01_1-3`、`02_4-6`、`03_7-8`。
-- **写完会重新打开核对。** Excel 检查非空单元格的位置、内容和类型，CSV 逐行核对字段。程序还会比对源文件摘要，发现预览后内容改变会要求重新选择。
-- **整批通过才交付。** 先在临时目录处理，全部核对通过才生成结果目录。正常取消或处理失败时会清理临时结果。源文件保持不变。
-- **本地处理。** 拆分无需联网或安装 Excel。程序不负责将结果上传到业务系统。
+
+## 正在核对什么
+
+**每份写完都会重新打开，按本次拆分计划核对内容。** 例如预期第 2 份有 5,000 条，实际只写了 4,999 条，或某个编号从 `000123` 变成了 `123`，核对会失败。程序会停止，避免把已写好的第 1 份当成完整结果交给你。
+
+| 界面提示 | 程序在做什么 |
+| --- | --- |
+| 正在核对行号 | 检查行号是否有效、表头是否有内容，按原顺序找出非空明细，算出份数。大表要扫描到末尾。 |
+| 正在准备文件 | 复制原文件，核对副本与预览时的文件是否一致。Excel 转 CSV 或 TXT 时，还会读取公式上次保存的结果。 |
+| 正在拆分和核对 | 每份先写入临时目录，再读回来。Excel 检查工作表、非空单元格的位置、值和类型，公式检查迁移后的公式文本。CSV 和 TXT 按各自的编码和分隔符读回，逐行逐字段比较，TXT 还会检查编码标记。 |
+| 拆分完成 | 全部通过并再次检查原文件后，才显示整批结果。正常取消或核对失败会清理本次临时结果，原文件和以前的结果不受影响。 |
+
+**原表中途被改怎么办？** 程序在预览前后、建立副本和交付前比对文件指纹（SHA-256）。若发现磁盘上的内容发生变化，会停止并请你重新选文件。尚未保存的编辑不会被读取。
+
+**还需要你确认什么？** 核对能发现写出结果与计划不符，但无法判断你选的表头和起始行是否符合业务，也无法判断原表金额、公式逻辑或已保存的计算结果是否正确。首次批导请先用一小份确认目标系统能正确识别列、编号和金额。
+
+**文件在哪里处理？** 工具在原文件旁建立临时目录，不主动上传数据。若原文件位于 OneDrive 或共享盘，临时副本和结果也可能同步或共享。敏感数据请放在有权限的目录，导出前检查隐藏行列。核对不提供加密或脱敏。
 
 ## 选择输出格式
 
@@ -52,10 +68,13 @@ Windows 11 x64 用户下载后双击即可，无需安装 Python、开发工具�
 | Excel → CSV | 保存值，公式取原文件上次保存的计算结果，不带样式、图表或批注 | 系统只接收 CSV |
 | CSV → Excel | 字段按文本写入，保留文本编号和长数字串 | 用 Excel 检查批次 |
 | CSV → CSV | 保留字段内容，统一输出为逗号分隔的 UTF-8 文件，带 BOM | 按导入上限分批 |
+| Excel / CSV → Unicode 文本（.txt） | UTF-16 LE，带 BOM，制表符分列，Windows 换行。只保存数据 | 导入模板要求 Unicode 文本或 UTF-16 LE 制表符文件 |
 
-**有公式时**，转 CSV 前请先在 Excel 中重算并保存。工具不会计算公式，也无法判断已有结果是否过期。缺少可读取的计算结果时会提示单元格并停止。输出 Excel 时会尝试迁移公式引用，打开结果后由 Excel 重算。
+**导出 TXT** 时，在「全部保存为」选「Unicode 文本 (.txt)」即可，所有分卷采用同一格式。字段内含制表符、双引号或换行时会加引号并转义。TXT 仅用于输出。若对方要求 UTF-8 或逗号分隔，请先核对格式要求。
 
-**有前导零时**，文本 `000123` 可以保留。如果原值是数字 `123`，仅靠显示格式补足六位，CSV 中得到的是 `123`。用 Excel 查看 CSV 时请将编号列按文本导入，避免自动转成数字。
+**有公式时**，转 CSV 或 TXT 前请先在 Excel 中重算并保存。工具不会计算公式，也无法判断已有结果是否过期。缺少可读取的计算结果时会提示单元格并停止。输出 Excel 时会尝试迁移公式引用，打开结果后由 Excel 重算。
+
+**有前导零时**，文本 `000123` 可以保留。如果原值是数字 `123`，仅靠显示格式补足六位，CSV 或 TXT 中得到的是 `123`。用 Excel 查看 CSV 或 TXT 时请将编号列按文本导入，避免自动转成数字。
 
 ## 使用边界
 
@@ -99,7 +118,7 @@ New-Item -ItemType Directory -Force -Path .\样本
 
 ### 验证与代码来源
 
-[v1.0.2 的 21 项自动化测试](test_batches.py)覆盖分卷命名、错位表头、数据类型、公式、图表引用、格式互转、异常和取消等场景。[GitHub Actions](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/actions/workflows/tests.yml) 在 Windows 上运行文件级测试，不包含桌面 Excel 的视觉验收。
+[本版 25 项自动化测试](test_batches.py)包含模拟第二份 TXT 漏写和拆分中原文件被改的检查，也覆盖分卷命名、错位表头、数据类型、公式、图表引用、格式互转、异常和取消等场景。[GitHub Actions](https://github.com/OrangeMoon-hub/Excel_Row_Splitter/actions/workflows/tests.yml) 在 Windows 上运行文件级测试，不包含桌面 Excel 的视觉验收。顶部徽章显示的是 main 分支结果。
 
 [桌面界面](main.py)和[分批与核对逻辑](row_batches.py)独立维护。[工作表处理模块](excel_combiner/)派生自 [Excel Combiner](https://github.com/OrangeMoon-hub/Excel_combiner)，已随仓库附带，无需另外下载。模块使用了 openpyxl 的内部接口，升级依赖后请重新测试。
 

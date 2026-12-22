@@ -58,7 +58,7 @@ class BatchTests(TestCase):
         self.file=self.dir/'门店订单.12月.xlsx'
         self.source([['标题'],['编号'],['示例'],[1],[],[2],[3],[4],[5],[],[6],[7]])
         plan=self.plan(2,4)
-        for ext in ('.xlsx','.csv'):
+        for ext in ('.xlsx','.csv','.txt'):
             names=[f'门店订单.12月_{span}{ext}' for span in ('01_1-3','02_4-6','03_7-7')]
             self.assertEqual([name for name,_ in plan.batches(3,ext)],names)
             output=tool.split(plan,3,output_format=ext)
@@ -259,8 +259,9 @@ class BatchTests(TestCase):
 
     def test_csv_missing_cached_result(self):
         self.source([['金额'],[1],['=A2*2']])
-        with self.assertRaisesRegex(tool.InputError,'A3'):
-            tool.split(self.plan(),1,output_format='.csv')
+        for ext in ('.csv','.txt'):
+            with self.subTest(ext=ext), self.assertRaisesRegex(tool.InputError,'A3'):
+                tool.split(self.plan(),1,output_format=ext)
         self.assertEqual(list(self.dir.iterdir()),[self.file])
 
     def test_csv_formula_values(self):
@@ -270,6 +271,71 @@ class BatchTests(TestCase):
         rows=[r for f in sorted(out.iterdir()) for r in tool.csv_rows(f)[4:]]
         self.assertEqual([r[0] for r in rows],[f'{i:06d}' for i in range(1,13)])
         self.assertEqual([float(r[5]) for r in rows],[i%10*2.5 for i in range(1,13)])
+
+    def test_excel_unicode_text_batches(self):
+        example(self.file,12,True)
+        raw=self.file.read_bytes()
+        plan=tool.inspect_source(self.file,'明细',3,5)
+        out=tool.split(plan,5,output_format='.txt')
+        parts=sorted(out.iterdir())
+        self.assertEqual([p.name for p in parts],['原样_01_1-5.txt','原样_02_6-10.txt','原样_03_11-12.txt'])
+        seen=[]
+        for part,n in zip(parts,[5,5,2],strict=True):
+            data=part.read_bytes()
+            self.assertEqual(data[:2],b'\xff\xfe')
+            self.assertIn('单号\t门店\t出货日期\t数量\t单价\t金额\t已签收\r\n',data[2:].decode('utf-16-le'))
+            with part.open(encoding='utf-16',newline='') as f:
+                rows=list(csv.reader(f,dialect='excel-tab'))
+            self.assertEqual(len(rows),n+4)
+            self.assertEqual(rows[3][1:3],['示例','999'])
+            seen.extend(rows[4:])
+        self.assertEqual([r[0] for r in seen],[f'{i:06d}' for i in range(1,13)])
+        self.assertEqual([float(r[5]) for r in seen],[i%10*2.5 for i in range(1,13)])
+        self.assertEqual(seen[0][-1],'FALSE')
+        self.assertEqual(self.file.read_bytes(),raw)
+
+    def test_csv_unicode_text_escaping(self):
+        src=self.dir/'订单.csv'
+        rows=[['编号','备注','数值'],['001','甲\t乙, "引号"\r\n下行😀',''],[],['002','杭州','0']]
+        with src.open('w',encoding='utf-8-sig',newline='') as f:
+            csv.writer(f).writerows(rows)
+        plan=tool.inspect_source(src,'CSV',1,2)
+        out=tool.split(plan,1,output_format='.txt')
+        for i,expected in enumerate([rows[1],rows[3]],1):
+            part=out/f'订单_{i:02d}_{i}-{i}.txt'
+            with part.open(encoding='utf-16',newline='') as f:
+                self.assertEqual(list(csv.reader(f,dialect='excel-tab')),[rows[0],expected])
+        with self.assertRaises(tool.InputError):
+            tool.filesheets(part)
+        self.assertEqual(next(plan.batches(1))[0],'订单_01_1-1.csv')
+
+    def test_unicode_text_incomplete_second_part_blocks_delivery(self):
+        self.source([['编号'],['0001'],['0002']])
+        original=self.file.read_bytes()
+        writer=csv.writer
+        def broken(stream,*args,**kwargs):
+            real=writer(stream,*args,**kwargs)
+            if '_02_' not in str(stream.name):
+                return real
+            class ShortWriter:
+                def writerows(self,rows):
+                    real.writerows(list(rows)[:-1])
+            return ShortWriter()
+        with patch.object(csv,'writer',side_effect=broken):
+            with self.assertRaisesRegex(tool.ProcessingError,'02_2-2.txt'):
+                tool.split(self.plan(),1,output_format='.txt')
+        self.assertEqual(list(self.dir.iterdir()),[self.file])
+        self.assertEqual(self.file.read_bytes(),original)
+
+    def test_source_change_during_split_blocks_delivery(self):
+        self.source([['编号'],[1],[2]])
+        def change(i,total,name):
+            if i==2:
+                self.source([['编号'],[3]])
+        with self.assertRaisesRegex(tool.InputError,'拆分期间'):
+            tool.split(self.plan(),1,progress=change,output_format='.txt')
+        self.assertEqual(list(self.dir.iterdir()),[self.file])
+        self.assertEqual(self.load(self.file)['A2'].value,3)
 
 if __name__=='__main__':
     main()

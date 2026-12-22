@@ -12,7 +12,8 @@ import openpyxl
 from excel_combiner import split_core as core
 from excel_combiner.errors import InputError, ProcessingError
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
+TEXT_OUTPUTS = {'.csv': ('utf-8-sig', 'excel'), '.txt': ('utf-16-le', 'excel-tab')}
 
 
 @dataclass(frozen=True)
@@ -30,8 +31,8 @@ class Plan:
         if type(limit) is not int or limit < 1:
             raise InputError("每份明细条数应为正整数。")
         suffix = output_format or self.source.suffix.lower()
-        if suffix not in ('.xlsx', '.csv'):
-            raise InputError("保存格式请选择 Excel 或 CSV。")
+        if suffix != '.xlsx' and suffix not in TEXT_OUTPUTS:
+            raise InputError("保存格式请选择 Excel、CSV 或 Unicode 文本。")
         starts = range(0, len(self.records), limit)
         digits = max(2, len(str(len(starts))))
         for part, i in enumerate(starts, 1):
@@ -200,6 +201,21 @@ def excel_values(source, plan):
         wb.close()
 
 
+def write_text_chunk(target, expected):
+    encoding, dialect = TEXT_OUTPUTS[target.suffix]
+    with target.open('x', newline='', encoding=encoding) as f:
+        if encoding == 'utf-16-le':
+            f.write('\ufeff')
+        csv.writer(f, dialect=dialect).writerows(expected)
+    # Decode the actual file, including quoted tabs/newlines, without a fallback encoding.
+    with target.open('r', newline='', encoding=encoding) as f:
+        if encoding == 'utf-16-le' and f.read(1) != '\ufeff':
+            raise ProcessingError(f'{target.name} 缺少 Unicode 编码标记。')
+        actual = tuple(tuple(row) for row in csv.reader(f, dialect=dialect, strict=True))
+    if actual != tuple(expected):
+        raise ProcessingError(f'{target.name} 内容核对失败，未交付本批结果。')
+
+
 def write_chunk(source, plan, target, rows):
     if plan.csv_data:
         expected = list(plan.csv_data[:plan.start-1]) + [plan.csv_data[i-1] for i in rows]
@@ -211,10 +227,7 @@ def write_chunk(source, plan, target, rows):
                                         for r, row in enumerate(expected, 1)
                                         for c, value in enumerate(row, 1) if value})
             return
-        with target.open('x', newline='', encoding='utf-8-sig') as f:
-            csv.writer(f).writerows(expected)
-        if csv_rows(target) != tuple(expected):
-            raise ProcessingError('CSV 内容核对失败。')
+        write_text_chunk(target, expected)
         return
     wb = core.load_split_workbook(source, {plan.sheet})
     try:
@@ -262,7 +275,7 @@ def split(plan, limit, progress=lambda *args: None, cancelled=lambda: False, out
             raise InputError('原文件已更新，请重新选择后再拆分。')
         work = stage / 'parts'
         work.mkdir()
-        if output_format == '.csv' and not plan.csv_data:
+        if output_format in TEXT_OUTPUTS and not plan.csv_data:
             plan = replace(plan, csv_data=excel_values(source, plan))
         for index, (name, rows) in enumerate(plan.batches(limit, output_format), 1):
             if cancelled():

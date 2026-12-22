@@ -88,7 +88,7 @@ class App:
         formats=tk.Frame(card,bg=CARD)
         formats.pack(fill='x',pady=(9,0))
         label(formats,'全部保存为',10,True).pack(side='left',padx=(0,12))
-        for text,suffix in [('Excel (.xlsx)','.xlsx'),('CSV (UTF-8，仅数据)','.csv')]:
+        for text,suffix in [('Excel (.xlsx)','.xlsx'),('CSV (UTF-8)','.csv'),('Unicode 文本 (.txt)','.txt')]:
             option=tk.Radiobutton(formats,text=text,value=suffix,variable=self.output_format,
                                   bg=CARD,fg=INK,activebackground=CARD,command=self.refresh)
             option.pack(side='left',padx=(0,8))
