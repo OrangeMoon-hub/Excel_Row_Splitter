@@ -148,12 +148,14 @@ class BatchTests(TestCase):
             tool.split(self.plan(),1)
         self.assertEqual(list(self.dir.iterdir()),[self.file])
 
-    def test_cross_part_formula_no_partial_results(self):
+    def test_cross_part_formula_keeps_verified_part(self):
         self.source([['A','B'],[1,'=A2*3'],[2,'=A2+A3']])
         original=self.file.read_bytes()
         with self.assertRaisesRegex(tool.InputError,'B3'):
             tool.split(self.plan(),1)
-        self.assertEqual(list(self.dir.iterdir()),[self.file])
+        out=self.dir/'原样_按行拆分'
+        self.assertEqual([p.name for p in out.iterdir()],['原样_01_1-1.xlsx'])
+        self.assertEqual(self.load(next(out.iterdir()))['B2'].value,'=A2*3')
         self.assertEqual(self.file.read_bytes(),original)
 
     def test_cancel_and_error(self):
@@ -260,9 +262,11 @@ class BatchTests(TestCase):
     def test_csv_missing_cached_result(self):
         self.source([['金额'],[1],['=A2*2']])
         for ext in ('.csv','.txt'):
+            status=tool.Delivery()
             with self.subTest(ext=ext), self.assertRaisesRegex(tool.InputError,'A3'):
-                tool.split(self.plan(),1,output_format=ext)
-        self.assertEqual(list(self.dir.iterdir()),[self.file])
+                tool.split(self.plan(),1,output_format=ext,delivery=status)
+            self.assertEqual((status.count,status.next_row),(1,3))
+            self.assertEqual([p.name for p in status.folder.iterdir()],['原样_01_1-1'+ext])
 
     def test_csv_formula_values(self):
         example(self.file,12,True)
@@ -309,7 +313,7 @@ class BatchTests(TestCase):
             tool.filesheets(part)
         self.assertEqual(next(plan.batches(1))[0],'订单_01_1-1.csv')
 
-    def test_unicode_text_incomplete_second_part_blocks_delivery(self):
+    def test_unicode_text_incomplete_second_part_keeps_first(self):
         self.source([['编号'],['0001'],['0002']])
         original=self.file.read_bytes()
         writer=csv.writer
@@ -324,7 +328,9 @@ class BatchTests(TestCase):
         with patch.object(csv,'writer',side_effect=broken):
             with self.assertRaisesRegex(tool.ProcessingError,'02_2-2.txt'):
                 tool.split(self.plan(),1,output_format='.txt')
-        self.assertEqual(list(self.dir.iterdir()),[self.file])
+        out=self.dir/'原样_按行拆分'
+        self.assertEqual([p.name for p in out.iterdir()],['原样_01_1-1.txt'])
+        self.assertIn('0001',next(out.iterdir()).read_text(encoding='utf-16'))
         self.assertEqual(self.file.read_bytes(),original)
 
     def test_source_change_during_split_blocks_delivery(self):
@@ -334,8 +340,145 @@ class BatchTests(TestCase):
                 self.source([['编号'],[3]])
         with self.assertRaisesRegex(tool.InputError,'拆分期间'):
             tool.split(self.plan(),1,progress=change,output_format='.txt')
-        self.assertEqual(list(self.dir.iterdir()),[self.file])
+        out=self.dir/'原样_按行拆分'
+        self.assertEqual([p.name for p in out.iterdir()],['原样_01_1-1.txt'])
         self.assertEqual(self.load(self.file)['A2'].value,3)
+
+    def test_relay_matches_single_run(self):
+        example(self.file,12,True)
+        plan=tool.inspect_source(self.file,'明细',3,5)
+        for fmt in ('.xlsx','.csv','.txt'):
+            with self.subTest(fmt=fmt):
+                full=tool.split(plan,5,output_format=fmt)
+                status=tool.Delivery()
+                def fail(i,total,name):
+                    if i==3:
+                        raise OSError('interrupted')
+                with self.assertRaises(OSError):
+                    tool.split(plan,5,fail,output_format=fmt,delivery=status)
+                self.assertEqual((status.parts,status.count,status.next_row),(2,10,16))
+                rest=tool.split(plan.resume_at(status.next_row),5,output_format=fmt)
+                actual=sorted(status.folder.iterdir())+list(rest.iterdir())
+                for a,b in zip(sorted(full.iterdir()),actual,strict=True):
+                    self.assertEqual(a.name,b.name)
+                    if fmt=='.xlsx':
+                        self.assertEqual(list(self.load(a).values),list(self.load(b).values))
+                        self.assertEqual(self.load(b)['C4'].value,999)
+                    else:
+                        self.assertEqual(a.read_bytes(),b.read_bytes())
+
+    def test_failure_after_ten_and_early_move(self):
+        self.source([['订单']]+[[i] for i in range(1,32)])
+        p=self.plan()
+        status=tool.Delivery()
+        taken=self.dir/'取走.csv'
+        def move(i,total,name):
+            if i==2:
+                (status.folder/'原样_01_1-3.csv').rename(taken)
+            if i==11:
+                raise OSError('disk full')
+        with self.assertRaises(OSError):
+            tool.split(p,3,move,output_format='.csv',delivery=status)
+        self.assertEqual((status.count,status.parts,status.next_row),(30,10,32))
+        self.assertEqual(len(list(status.folder.iterdir())),9)
+        tail=tool.split(p.resume_at(32),3,output_format='.csv')
+        self.assertEqual([f.name for f in tail.iterdir()],['原样_11_31-31.csv'])
+        files=[taken]+sorted(status.folder.iterdir())+list(tail.iterdir())
+        self.assertEqual([int(r[0]) for f in files for r in tool.csv_rows(f)[1:]],list(range(1,32)))
+
+    def test_relay_boundaries(self):
+        self.source([['标题'],['ID'],['例'],[1],[],[2],[3],[4]])
+        p=self.plan(2,4)
+        for r in [0,3,9,False]:
+            with self.assertRaises(tool.InputError):
+                p.resume_at(r)
+        q=p.resume_at(5)
+        self.assertEqual((q.offset,q.records[q.offset]),(1,6))
+        self.assertEqual(list(q.batches(2)),[('原样_01_2-3.xlsx',(6,7)),('原样_02_4-4.xlsx',(8,))])
+        self.assertEqual(next(p.resume_at(7).batches(2))[0],'原样_02_3-4.xlsx')
+
+    def test_cancel_in_second_part(self):
+        self.source([['ID'],[1],[2],[3]])
+        status=tool.Delivery()
+        with self.assertRaisesRegex(tool.InputError,'取消'):
+            tool.split(self.plan(),1,cancelled=lambda:status.count==1,delivery=status)
+        self.assertEqual(status.next_row,3)
+        self.assertEqual(len(list(status.folder.iterdir())),1)
+
+    def test_retry_publish_rechecks_source_and_cancel(self):
+        self.source([['ID'],[1],[2]])
+        for kind,pattern in [('edit','拆分期间'),('cancel','取消'),('damage','核对后')]:
+            self.source([['ID'],[1],[2]])
+            status=tool.Delivery()
+            stopped=[]
+            real=tool.publish
+            def locked(temp,final):
+                if status.parts==0:
+                    return real(temp,final)
+                if kind=='edit':
+                    self.source([['ID'],[11],[22]])
+                elif kind=='cancel':
+                    stopped.append(1)
+                else:
+                    temp.write_bytes(b'changed')
+                raise PermissionError(13,'locked')
+            error=tool.ProcessingError if kind=='damage' else tool.InputError
+            with patch.object(tool,'publish',side_effect=locked),self.assertRaisesRegex(error,pattern):
+                tool.split(self.plan(),1,cancelled=lambda:bool(stopped),delivery=status)
+            self.assertEqual((status.parts,status.next_row),(1,3))
+            self.assertEqual(len(list(status.folder.iterdir())),1)
+
+    def test_no_retry_for_disk_or_corruption(self):
+        for exc in [OSError(28,'disk full'),tool.ProcessingError('bad data')]:
+            with patch.object(tool,'sleep') as wait,self.assertRaises(type(exc)):
+                tool.retry_io(lambda: self.raise_error(exc),lambda:False,lambda *_:None,'verify')
+            wait.assert_not_called()
+
+    @staticmethod
+    def raise_error(exc):
+        raise exc
+
+    def test_recheck_can_retry_after_completed_read(self):
+        self.source([['编号'],[1]])
+        real=tool.verify
+        seen=[]
+        def reader(*args):
+            real(*args)
+            seen.append(1)
+            if len(seen)==1:
+                raise PermissionError(13,'busy')
+        with patch.object(tool,'verify',side_effect=reader):
+            out=tool.split(self.plan(),1)
+        self.assertEqual(len(seen),2)
+        self.assertEqual(self.load(next(out.iterdir()))['A2'].value,1)
+
+    def test_delivery_conflict_never_overwrites(self):
+        self.source([['编号'],[1],[2]])
+        status=tool.Delivery()
+        def conflict(i,total,name):
+            if i==2:
+                (status.folder/name).write_bytes(b'other')
+        with self.assertRaises(FileExistsError):
+            tool.split(self.plan(),1,progress=conflict,delivery=status)
+        self.assertEqual((status.count,status.next_row),(1,3))
+        self.assertEqual((status.folder/'原样_02_2-2.xlsx').read_bytes(),b'other')
+
+    def test_csv_logical_rows(self):
+        p=self.dir/'订单.csv'
+        p.write_text('ID,备注\n001,"甲\n乙"\n\n002,广州\n003,上海\n',encoding='utf-8-sig')
+        plan=tool.inspect_source(p,'CSV',1,2).resume_at(4)
+        out=tool.split(plan,1,output_format='.csv')
+        self.assertEqual(tool.csv_rows(out/'订单_02_2-2.csv')[-1],('002','广州'))
+
+    def test_repair_and_resume_with_new_preview(self):
+        self.source([['编号','金额'],['001',10],['002',20],['003','=A4*2']])
+        receipt=tool.Delivery()
+        with self.assertRaisesRegex(tool.InputError,'B4'):
+            tool.split(self.plan(),1,output_format='.txt',delivery=receipt)
+        self.assertEqual((receipt.parts,receipt.next_row),(2,4))
+        self.source([['编号','金额'],['001',10],['002',20],['003',30]])
+        out=tool.split(self.plan().resume_at(receipt.next_row),1,output_format='.txt')
+        self.assertEqual((out/'原样_03_3-3.txt').read_text(encoding='utf-16'),'编号\t金额\n003\t30\n')
 
 if __name__=='__main__':
     main()

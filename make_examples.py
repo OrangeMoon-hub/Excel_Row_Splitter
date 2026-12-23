@@ -59,7 +59,22 @@ def example(path, count, offset):
                 assert n==count
             target.writestr(info,raw)
 
+def relay_example(path):
+    """Third part deliberately needs recalculation. Opening and saving in Excel repairs it."""
+    buf=BytesIO()
+    example(buf,10003,False)
+    with ZipFile(buf) as source, ZipFile(path,'w') as target:
+        for info in source.infolist():
+            raw=source.read(info)
+            if info.filename=='xl/worksheets/sheet1.xml':
+                marker=b'<f>D10002*E10002</f><v>2.5</v>'
+                assert raw.count(marker)==1
+                raw=raw.replace(marker,b'<f>D10002*E10002</f><v/>')
+            target.writestr(info,raw)
+
+
 if __name__=='__main__':
     d=Path(sys.argv[1])
     example(d/'01-默认设置-10003条.xlsx',10003,False)
     example(d/'02-表头3起始5-共12条.xlsx',12,True)
+    relay_example(d/'03-拆分接力-第三份中断.xlsx')
