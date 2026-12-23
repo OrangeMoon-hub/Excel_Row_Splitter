@@ -55,6 +55,7 @@ class App:
         self.output_format = tk.StringVar(value='.xlsx')
         self.relay = tk.BooleanVar(value=False)
         self.relay_row = tk.StringVar()
+        self.relay_folder = None
         self.inputs = []
         panel = tk.Frame(root,bg=BG,padx=23,pady=18)
         panel.pack(fill='both',expand=True)
@@ -104,6 +105,12 @@ class App:
         label(self.relaybox,'行继续（含该行）',10).pack(side='left',padx=5)
         self.inputs.extend([check,self.resume_entry])
         self.relay_hint=label(card,'请确认已交付部分未增删、未重排，保持每份条数不变。',9,color='#905418')
+        self.destination=tk.Frame(card,bg=CARD)
+        choose_folder=button(self.destination,'选择文件夹…',self.choose_relay_folder,False)
+        choose_folder.pack(side='right')
+        self.inputs.append(choose_folder)
+        self.destination_text=label(self.destination,'',9,color=GRAY)
+        self.destination_text.pack(side='left')
         formats=tk.Frame(card,bg=CARD)
         self.formats=formats
         formats.pack(fill='x',pady=(9,0))
@@ -132,6 +139,7 @@ class App:
         self.action.config(state='disabled')
         root.update_idletasks()
         width=card.winfo_reqwidth()
+        self.destination_text.configure(wraplength=width-choose_folder.winfo_reqwidth()-52,justify='left')
         self.detail.configure(wraplength=width-35)
         self.status.configure(wraplength=width-35,justify='left')
         self.filename.configure(wraplength=width-self.pick.winfo_reqwidth()-57,justify='left')
@@ -152,12 +160,33 @@ class App:
         if self.relay.get():
             self.relaybox.pack(side='left')
             self.relay_hint.pack(anchor='w',before=self.formats,pady=(4,0))
+            self.destination.pack(fill='x',before=self.formats,pady=(4,0))
+            self.show_relay_folder()
             self.resume_entry.focus_set()
             self.resume_entry.selection_range(0,'end')
         else:
+            self.relay_folder=None
+            self.destination.pack_forget()
             self.relaybox.pack_forget()
             self.relay_hint.pack_forget()
         self.refresh()
+
+    def show_relay_folder(self):
+        if self.relay_folder is None:
+            text='接力到原结果文件夹，开始时可选择'
+        else:
+            path=str(self.relay_folder)
+            text='接力到 '+(path if len(path)<=46 else path[:3]+'…'+path[-42:])
+        self.destination_text.config(text=text)
+
+    def choose_relay_folder(self):
+        folder=filedialog.askdirectory(parent=self.root,title='选择原结果文件夹（不会覆盖同名文件）',
+                                       initialdir=str(self.folder),mustexist=True)
+        if not folder:
+            return False
+        self.relay_folder=Path(folder)
+        self.show_relay_folder()
+        return True
 
     def change_sheet(self,*_):
         self.invalidate()
@@ -284,6 +313,13 @@ class App:
         count=(self.pending.remaining-1)//n+1
         if count>100 and not messagebox.askokcancel('确认文件数量',f'将生成 {count:,} 个文件，可能需要较长时间。继续吗？',parent=self.root):
             return
+        if self.relay.get():
+            if self.relay_folder is not None and not self.relay_folder.is_dir():
+                messagebox.showinfo('请选择接力位置','原结果文件夹已移动或删除，请重新选择文件夹。',parent=self.root)
+                self.relay_folder=None
+                self.show_relay_folder()
+            if self.relay_folder is None and not self.choose_relay_folder():
+                return
         self.delivery=engine.Delivery()
         self.lock(True)
         self.stop.clear()
@@ -295,7 +331,7 @@ class App:
         def notify(key,value):
             self.events.put((self.revision,key,value))
         self.launch('done',engine.split,self.pending,n,update,self.stop.is_set,self.output_format.get(),
-                    delivery=self.delivery,notify=notify)
+                    delivery=self.delivery,notify=notify,relay_folder=self.relay_folder if self.relay.get() else None)
 
     def aux(self):
         if self.busy:
@@ -319,6 +355,8 @@ class App:
             self.root.destroy()
 
     def continue_from(self,row):
+        if self.delivery.parts:
+            self.relay_folder=self.delivery.folder
         self.invalidate()
         self.relay.set(True)
         self.relay_row.set(str(row))
@@ -334,6 +372,8 @@ class App:
         if self.stop.is_set():
             reason='已交付的文件可以继续使用。' if receipt.parts else '本次尚未交付文件。'
             tip=f'下次可用「拆分接力」从原表第 {row} 行继续。'
+        elif '同名文件' in reason:
+            tip=f'请先核对同名文件，避免重复导入。如需另存，从第 {row} 行接力并选择其他文件夹。'
         elif '变化' in reason or '更新' in reason:
             tip=f'原表已更改。请先核对顺序及行号，原计划从第 {row} 行接力。'
         elif '公式' in reason or '单元格' in reason:

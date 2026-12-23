@@ -357,8 +357,9 @@ class BatchTests(TestCase):
                 with self.assertRaises(OSError):
                     tool.split(plan,5,fail,output_format=fmt,delivery=status)
                 self.assertEqual((status.parts,status.count,status.next_row),(2,10,16))
-                rest=tool.split(plan.resume_at(status.next_row),5,output_format=fmt)
-                actual=sorted(status.folder.iterdir())+list(rest.iterdir())
+                rest=tool.split(plan.resume_at(status.next_row),5,output_format=fmt,relay_folder=status.folder)
+                self.assertEqual(rest,status.folder)
+                actual=sorted(rest.iterdir())
                 for a,b in zip(sorted(full.iterdir()),actual,strict=True):
                     self.assertEqual(a.name,b.name)
                     if fmt=='.xlsx':
@@ -381,10 +382,40 @@ class BatchTests(TestCase):
             tool.split(p,3,move,output_format='.csv',delivery=status)
         self.assertEqual((status.count,status.parts,status.next_row),(30,10,32))
         self.assertEqual(len(list(status.folder.iterdir())),9)
-        tail=tool.split(p.resume_at(32),3,output_format='.csv')
-        self.assertEqual([f.name for f in tail.iterdir()],['原样_11_31-31.csv'])
-        files=[taken]+sorted(status.folder.iterdir())+list(tail.iterdir())
+        tail=tool.split(p.resume_at(32),3,output_format='.csv',relay_folder=status.folder)
+        self.assertEqual(tail,status.folder)
+        files=[taken]+sorted(tail.iterdir())
         self.assertEqual([int(r[0]) for f in files for r in tool.csv_rows(f)[1:]],list(range(1,32)))
+
+    def test_relay_reuses_exact_empty_folder_even_after_another_failure(self):
+        self.source([['ID'],[1],[2]])
+        p=self.plan()
+        first=tool.split(p,1)
+        second=tool.split(p,1)
+        self.assertNotEqual(first,second)
+        for f in second.iterdir():
+            f.unlink()
+        with patch.object(tool,'write_chunk',side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                tool.split(p.resume_at(3),1,relay_folder=second)
+        self.assertTrue(second.is_dir())
+        self.assertEqual(tool.split(p.resume_at(3),1,relay_folder=second),second)
+        self.assertEqual([f.name for f in second.iterdir()],['原样_02_2-2.xlsx'])
+        self.assertEqual(len(list(first.iterdir())),2)
+
+    def test_relay_refuses_missing_folder_and_existing_file(self):
+        self.source([['ID'],[1],[2]])
+        p=self.plan().resume_at(3)
+        folder=self.file.parent/'移动后'
+        with self.assertRaisesRegex(tool.InputError,'重新选择'):
+            tool.split(p,1,relay_folder=folder)
+        self.assertFalse(folder.exists())
+        folder.mkdir()
+        existing=folder/'原样_02_2-2.xlsx'
+        existing.write_bytes(b'existing')
+        with self.assertRaisesRegex(FileExistsError,'未覆盖'):
+            tool.split(p,1,relay_folder=folder)
+        self.assertEqual(existing.read_bytes(),b'existing')
 
     def test_relay_boundaries(self):
         self.source([['标题'],['ID'],['例'],[1],[],[2],[3],[4]])
@@ -477,7 +508,9 @@ class BatchTests(TestCase):
             tool.split(self.plan(),1,output_format='.txt',delivery=receipt)
         self.assertEqual((receipt.parts,receipt.next_row),(2,4))
         self.source([['编号','金额'],['001',10],['002',20],['003',30]])
-        out=tool.split(self.plan().resume_at(receipt.next_row),1,output_format='.txt')
+        out=tool.split(self.plan().resume_at(receipt.next_row),1,output_format='.txt',relay_folder=receipt.folder)
+        self.assertEqual(out,receipt.folder)
+        self.assertEqual(len(list(out.iterdir())),3)
         self.assertEqual((out/'原样_03_3-3.txt').read_text(encoding='utf-16'),'编号\t金额\n003\t30\n')
 
 if __name__=='__main__':

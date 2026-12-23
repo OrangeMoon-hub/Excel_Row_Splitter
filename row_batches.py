@@ -344,7 +344,7 @@ def publish(source, target):
 
 
 def split(plan, limit, progress=lambda *args: None, cancelled=lambda: False,
-          output_format=None, *, delivery=None, notify=lambda *args: None):
+          output_format=None, *, delivery=None, notify=lambda *args: None, relay_folder=None):
     if type(limit) is not int or limit <= 0:
         raise InputError('每份条数必须是正整数。')
     path = plan.source
@@ -354,14 +354,22 @@ def split(plan, limit, progress=lambda *args: None, cancelled=lambda: False,
         raise ValueError('每次任务需使用独立的交付记录。')
     receipt.next_row = plan.records[plan.offset]
     check_cancelled(cancelled)
+    if relay_folder is not None:
+        relay_folder = Path(relay_folder)
+        if not relay_folder.is_dir():
+            raise InputError('找不到接力文件夹，请重新选择原结果文件夹。')
     stage = Path(tempfile.mkdtemp(prefix='.分批-', dir=path.parent))
+    work = stage
     try:
         source = stage / ('input' + path.suffix.lower())
         with path.open('rb') as src, source.open('xb') as dest:
             shutil.copyfileobj(src, dest)
         if fingerprint(source) != plan.digest:
             raise InputError('原文件已更新，请重新选择后再拆分。')
-        receipt.folder = new_folder(path)
+        receipt.folder = new_folder(path) if relay_folder is None else relay_folder
+        # Keep the input copy beside the source. Publish by rename even across drives.
+        if relay_folder is not None and stage.stat().st_dev != relay_folder.stat().st_dev:
+            work = Path(tempfile.mkdtemp(prefix='.分批-', dir=relay_folder))
         notify('folder', receipt.folder)
         if output_format in TEXT_OUTPUTS and not plan.csv_data:
             plan = replace(plan, csv_data=excel_values(source, plan))
@@ -369,7 +377,7 @@ def split(plan, limit, progress=lambda *args: None, cancelled=lambda: False,
             check_cancelled(cancelled)
             progress(index, total, name)
             check_cancelled(cancelled)
-            temp = stage / ('正在写入_' + name)
+            temp = work / ('正在写入_' + name)
             try:
                 expected = write_chunk(source, plan, temp, rows)
             except InputError as exc:
@@ -405,11 +413,12 @@ def split(plan, limit, progress=lambda *args: None, cancelled=lambda: False,
         return receipt.folder
     finally:
         # Never roll back published files or mask the original error during cleanup.
-        try:
-            shutil.rmtree(stage)
-        except OSError:
-            receipt.cleanup_warning = f'临时目录未清理，可能含原表副本，请关闭占用后清理 {stage.name}。'
-        if receipt.folder is not None and not receipt.parts:
+        for directory in {work, stage}:
+            try:
+                shutil.rmtree(directory)
+            except OSError:
+                receipt.cleanup_warning += f'临时目录未清理，可能含数据，请关闭占用后清理 {directory}。'
+        if relay_folder is None and receipt.folder is not None and not receipt.parts:
             try:
                 receipt.folder.rmdir()
             except OSError:
