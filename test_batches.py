@@ -16,6 +16,15 @@ from make_examples import example
 
 
 class BatchTests(TestCase):
+    def test_preview_uses_same_columns_for_sparse_rows(self):
+        from main import sample_columns
+        header=('ID',)+(None,)*6+('Store',)
+        values=(None,)*7+('Shanghai',)
+        self.assertEqual(sample_columns(header,values),[0,7])
+        self.assertIn(7,sample_columns(tuple('ABCDEFGH'),values))
+        self.assertEqual(sample_columns(('ID','金额'),('0001',0)),[0,1])
+        self.assertEqual(sample_columns((),(None,False)),[1])
+
     def setUp(self):
         tmp=TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

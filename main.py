@@ -1,6 +1,7 @@
 """Windows desktop entry point for 按行数拆分."""
 import os
 import errno
+from datetime import datetime
 from pathlib import Path
 import queue
 import sys
@@ -87,7 +88,7 @@ class App:
         self.combo.pack(side='left',padx=12)
         self.combo.bind('<<ComboboxSelected>>',self.change_sheet)
         self.line=tk.Frame(card,height=1,bg='#E3EBED')
-        self.line.pack(fill='x',pady=(14,12))
+        self.line.pack(fill='x',pady=(10,8))
         fields=tk.Frame(card,bg=CARD)
         fields.pack(fill='x')
         for i,(name,var) in enumerate([('表头行',self.header),('明细起始行',self.start),('每份明细条数',self.limit)]):
@@ -97,26 +98,15 @@ class App:
             label(wrap,name,10,True).pack(anchor='w',pady=(0,5))
             border=tk.Frame(wrap,bg='white',highlightbackground='#B8C9CC',highlightcolor=ACCENT,highlightthickness=1)
             border.pack(fill='x')
-            entry=tk.Entry(border,width=12,textvariable=var,relief='flat',font=('Segoe UI',12),fg=INK,
+            entry=tk.Entry(border,width=15,textvariable=var,relief='flat',font=('Segoe UI',12),fg=INK,
                            bg=CARD,disabledbackground=BG,highlightthickness=0,selectbackground=ACCENT)
             entry.pack(fill='x',padx=7,pady=4)
             entry.bind('<FocusIn>',lambda e,b=border: b.config(highlightbackground=ACCENT))
             entry.bind('<FocusOut>',lambda e,b=border: b.config(highlightbackground='#B8C9CC'))
             entry.bind('<Control-a>',lambda e:(e.widget.select_range(0,'end'),'break')[1])
             self.inputs.append(entry)
-        preview=tk.Frame(card,bg=BG,padx=8,pady=6)
-        preview.pack(fill='x',pady=(9,0))
-        self.samples=[]
-        for title in ('表头','起始'):
-            strip=tk.Frame(preview,bg=BG)
-            strip.pack(fill='x')
-            key=label(strip,title,9,True,color=ACCENT)
-            key.config(width=14)
-            key.pack(side='left')
-            value=label(strip,'选文件后显示原表内容',10)
-            value.config(width=1)
-            value.pack(side='left',fill='x',expand=True)
-            self.samples.append((key,value))
+        self.preview=RowPreview(card)
+        self.preview.pack(fill='x',pady=(9,0))
         self.summary=label(card,'跳过空白行，计入隐藏明细。每份保留明细之前的内容。',9,color=GRAY)
         self.summary.pack(anchor='w',pady=(5,0))
         relaybar=tk.Frame(card,bg=CARD)
@@ -288,8 +278,7 @@ class App:
         self.cancel_read.pack_forget()
         self.activity.stop()
         self.activity.pack_forget()
-        for key,value in self.samples:
-            value.config(text='—')
+        self.preview.clear()
         self.summary.config(text='跳过空白行，计入隐藏明细。每份保留明细之前的内容。')
 
     def cancel_scan(self,reason=None):
@@ -357,10 +346,8 @@ class App:
                 self.lookup_stop=threading.Event()
                 self.delay=self.root.after(220,self.fetch_rows)
         values=[self.sample_row(n) for n in numbers]
-        for i,(key,display) in enumerate(self.samples):
-            n,row=numbers[i],values[i]
-            title='表头' if i==0 else '起始'
-            key.config(text=f'{title} · 第 {n} 行' if n else title)
+        notes=[]
+        for i,(n,row) in enumerate(zip(numbers,values)):
             if not n:
                 text='请输入有效行号'
             elif row is None:
@@ -370,15 +357,9 @@ class App:
             elif not engine.core._has_data(row):
                 text='该行为空，请调整表头' if i==0 else '该行为空，统计时跳过'
             else:
-                text=sample_text(row)
-                width=display.winfo_width()
-                if width>30:
-                    font=tkfont.Font(font=display.cget('font'))
-                    if font.measure(text)>width:
-                        while text and font.measure(text+'…')>width:
-                            text=text[:-1]
-                        text+='…'
-            display.config(text=text)
+                text=''
+            notes.append(text)
+        self.preview.update_rows(numbers,values,notes)
         if not h or not s or h>=s:
             summary='行号应为正整数，明细起始行须在表头之后。'
         else:
@@ -648,15 +629,117 @@ class App:
         self.root.after(75,self.poll)
 
 
-def sample_text(row):
-    if not engine.core._has_data(row[:5]):
-        offset=next(i for i,v in enumerate(row) if engine.core._has_data((v,)))
-        return get_column_letter(offset+1)+' 列起  '+sample_text(row[offset:])
-    parts=[]
-    for value in row[:5]:
-        text=' '.join(str(value).split()) if value is not None else ''
-        parts.append((text[:10]+'…' if len(text)>11 else text) or '—')
-    return '  |  '.join(parts)+('  …' if len(row)>5 else '')
+def sample_columns(header, values):
+    """Use physical column indexes; only omit columns empty in both rows."""
+    return sorted({i for row in (header,values) for i,v in enumerate(row)
+                   if engine.core._has_data((v,))})
+
+
+def sample_value(value):
+    if value is None:
+        return ''
+    if isinstance(value,bool):
+        return 'TRUE' if value else 'FALSE'
+    if isinstance(value,datetime):
+        return engine.csv_text(value)
+    return ' '.join(str(getattr(value,'text',value)).split())
+
+
+class RowPreview(tk.Frame):
+    """Two virtual rows with a frozen row label. Only paint visible columns."""
+    def __init__(self,parent):
+        super().__init__(parent,bg=CARD)
+        self.normal=tkfont.Font(family=FONT,size=9)
+        self.bold=tkfont.Font(family=FONT,size=9,weight='bold')
+        self.line=self.bold.metrics('linespace')+9
+        self.top=self.line-5
+        self.canvas=tk.Canvas(self,bg=CARD,bd=0,highlightthickness=0,width=1,
+                              height=2*self.line+self.top+1,takefocus=True)
+        self.canvas.pack(fill='x')
+        self.scroll=ttk.Scrollbar(self,orient='horizontal',command=self.move)
+        self.canvas.bind('<Configure>',lambda _:self.paint())
+        self.canvas.bind('<MouseWheel>',lambda e:self.shift(-1 if e.delta>0 else 1))
+        self.canvas.bind('<Left>',lambda _:self.shift(-1))
+        self.canvas.bind('<Right>',lambda _:self.shift(1))
+        self.canvas.bind('<Button-1>',lambda _:self.canvas.focus_set())
+        self.visible=4
+        self.offset=0
+        self.clear()
+
+    def clear(self):
+        self.offset=0
+        self.update_rows((None,None),((),()),('选择文件后显示字段','选择文件后显示明细'))
+
+    def update_rows(self,numbers,rows,notes):
+        cols=sample_columns(*(row or () for row in rows))
+        if cols!=getattr(self,'cols',None) or numbers!=getattr(self,'numbers',None):
+            self.offset=0
+            # If the first populated detail cell is far to the right, bring it into view.
+            if rows[1] and not notes[1]:
+                first=next((j for j,c in enumerate(cols) if c<len(rows[1]) and
+                            engine.core._has_data((rows[1][c],))),0)
+                if first>=self.visible:
+                    self.offset=first
+        self.cols,self.numbers,self.rows,self.notes=cols,numbers,rows,notes
+        self.paint()
+
+    def move(self,action,value,unit=None):
+        if action=='moveto':
+            self.offset=round(float(value)*len(self.cols))
+            self.paint()
+        else:
+            self.shift(int(value)*(self.visible if unit=='pages' else 1))
+
+    def shift(self,step):
+        self.offset+=step
+        self.paint()
+
+    def paint(self):
+        canvas=self.canvas
+        w=canvas.winfo_width()
+        if w<50:
+            return
+        canvas.delete('all')
+        left=self.bold.measure('起始 · 1000000 行')+18
+        room=max(1,w-left-1)
+        self.visible=max(1,min(5,room//(self.normal.measure('0000000000')+14)))
+        count=len(self.cols)
+        self.offset=max(0,min(self.offset,count-self.visible))
+        if count>self.visible:
+            self.scroll.pack(fill='x')
+            self.scroll.set(self.offset/count,(self.offset+self.visible)/count)
+        else:
+            self.scroll.pack_forget()
+        cols=self.cols[self.offset:self.offset+self.visible]
+        width=room/max(1,len(cols))
+        def cell(x,y,end,height,text,bg,fg,font,center=False):
+            canvas.create_rectangle(x,y,end,y+height,fill=bg,outline='#D3E2E0')
+            text=text[:60]+('…' if len(text)>60 else '')
+            if font.measure(text)>end-x-12:
+                while text and font.measure(text+'…')>end-x-12:
+                    text=text[:-1]
+                text+='…'
+            canvas.create_text((end+x)/2 if center else x+6,y+height/2,text=text,
+                               font=font,fill=fg,anchor='center' if center else 'w')
+        cell(0,0,left,self.top,'原表预览',BG,GRAY,self.normal,True)
+        if not cols:
+            cell(left,0,w-1,self.top,'原表列',BG,GRAY,self.normal,True)
+        for j,col in enumerate(cols):
+            cell(left+width*j,0,left+width*(j+1),self.top,get_column_letter(col+1),
+                 BG,GRAY,self.normal,True)
+        for i,(n,row,note) in enumerate(zip(self.numbers,self.rows,self.notes)):
+            y=self.top+self.line*i
+            title=('表头','起始')[i]
+            if n:
+                title+=f' · 第 {n} 行'
+            bg,font,fg=(MINT,self.bold,ACCENT) if i==0 else (CARD,self.normal,INK)
+            cell(0,y,left,self.line,title,bg,fg,self.bold,True)
+            if note:
+                cell(left,y,w-1,self.line,note,bg,GRAY,self.normal)
+                continue
+            for j,col in enumerate(cols):
+                value=sample_value(row[col]) if col<len(row) else ''
+                cell(left+width*j,y,left+width*(j+1),self.line,value,bg,fg,font)
 
 
 def label(parent,text,size,bold=False,color=INK):
