@@ -5,11 +5,15 @@ from pathlib import Path
 import queue
 import sys
 import threading
+from time import monotonic
 import tkinter as tk
+from tkinter import font as tkfont
+from openpyxl.utils import get_column_letter
 from tkinter import filedialog, ttk, messagebox
 from zipfile import BadZipFile
 
 import row_batches as engine
+from source_reader import lookup_excel
 from excel_combiner.errors import ExcelCombinerError
 
 BG, CARD, INK, GRAY = '#F2F5F6', '#FFFFFF', '#162E39', '#526772'
@@ -47,6 +51,15 @@ class App:
         self.revision = 0
         self.busy = False
         self.delay = None
+        self.reader_stop = threading.Event()
+        self.lookup_stop = threading.Event()
+        self.reading = False
+        self.index = self.pending = self.digest = None
+        self.prefix = ()
+        self.extra = {}
+        self.request = ()
+        self.phase = ''
+        self.last_tick = 0
         self.follow = True
         self.auto = False
         self.folder = Path(sys.executable if getattr(sys,'frozen',False) else __file__).parent
@@ -57,11 +70,10 @@ class App:
         self.relay_row = tk.StringVar()
         self.relay_folder = None
         self.inputs = []
-        panel = tk.Frame(root,bg=BG,padx=23,pady=18)
+        panel = tk.Frame(root,bg=BG,padx=20,pady=12)
         panel.pack(fill='both',expand=True)
-        label(panel,'按行数拆分',17,True).pack(anchor='w')
-        label(panel,'按原顺序分成多份，每份都保留明细之前的内容。',10,color=GRAY).pack(anchor='w',pady=(2,14))
-        card=tk.Frame(panel,bg=CARD,padx=17,pady=15,highlightthickness=1,highlightbackground='#DEE6E7')
+        label(panel,'按行数拆分',15,True).pack(anchor='w',pady=(0,7))
+        card=tk.Frame(panel,bg=CARD,padx=15,pady=10,highlightthickness=1,highlightbackground='#DEE6E7')
         card.pack(fill='x')
         top=tk.Frame(card,bg=CARD)
         top.pack(fill='x')
@@ -92,7 +104,21 @@ class App:
             entry.bind('<FocusOut>',lambda e,b=border: b.config(highlightbackground='#B8C9CC'))
             entry.bind('<Control-a>',lambda e:(e.widget.select_range(0,'end'),'break')[1])
             self.inputs.append(entry)
-        label(card,'跳过空白行，计入隐藏明细。明细起始行之前的内容每份都保留。',9,color=GRAY).pack(anchor='w',pady=(9,0))
+        preview=tk.Frame(card,bg=BG,padx=8,pady=6)
+        preview.pack(fill='x',pady=(9,0))
+        self.samples=[]
+        for title in ('表头','起始'):
+            strip=tk.Frame(preview,bg=BG)
+            strip.pack(fill='x')
+            key=label(strip,title,9,True,color=ACCENT)
+            key.config(width=14)
+            key.pack(side='left')
+            value=label(strip,'选文件后显示原表内容',10)
+            value.config(width=1)
+            value.pack(side='left',fill='x',expand=True)
+            self.samples.append((key,value))
+        self.summary=label(card,'跳过空白行，计入隐藏明细。每份保留明细之前的内容。',9,color=GRAY)
+        self.summary.pack(anchor='w',pady=(5,0))
         relaybar=tk.Frame(card,bg=CARD)
         relaybar.pack(fill='x',pady=(8,0))
         check=tk.Checkbutton(relaybar,text='拆分接力',variable=self.relay,command=self.toggle_relay,
@@ -124,8 +150,9 @@ class App:
         self.box.pack(fill='x',pady=(13,12))
         self.status=label(self.box,'等待选择文件',11,True,color=ACCENT)
         self.status.pack(anchor='w')
+        self.activity=ttk.Progressbar(self.box,mode='indeterminate',length=100)
         self.detail=label(self.box,'默认第 1 行为表头，从第 2 行开始，每份 5000 条。',9,color=GRAY)
-        self.detail.configure(justify='left',anchor='nw',height=3)
+        self.detail.configure(justify='left',anchor='nw',height=2)
         self.detail.pack(fill='x',pady=(3,0))
         bottom=tk.Frame(panel,bg=BG)
         bottom.pack(fill='x')
@@ -136,9 +163,11 @@ class App:
         self.secondary.pack(side='right',padx=10)
         self.secondary.pack_forget()
         self.open_button=button(bottom,'打开结果文件夹',self.open_output,False)
+        self.cancel_read=button(bottom,'取消读取',self.cancel_scan,False)
         self.action.config(state='disabled')
         root.update_idletasks()
         width=card.winfo_reqwidth()
+        self.summary.configure(wraplength=width-36,justify='left')
         self.destination_text.configure(wraplength=width-choose_folder.winfo_reqwidth()-52,justify='left')
         self.detail.configure(wraplength=width-35)
         self.status.configure(wraplength=width-35,justify='left')
@@ -151,8 +180,9 @@ class App:
         root.after(75,self.poll)
         root.update_idletasks()
         x=max(0,(root.winfo_screenwidth()-root.winfo_reqwidth())//2)
-        y=max(0,(root.winfo_screenheight()-root.winfo_reqheight())//2-32)
+        y=max(0,(root.winfo_screenheight()-root.winfo_reqheight())//2-80)
         root.geometry(f'+{x}+{y}')
+        root.bind('<Configure>',self.keep_visible)
         if len(sys.argv)==2:
             root.after(150,lambda:self.select(Path(sys.argv[1])))
 
@@ -199,12 +229,12 @@ class App:
             self.auto=True
             self.start.set(str(int(self.header.get())+1))
             self.auto=False
-        self.invalidate()
+        self.refresh()
 
     def on_start(self,*_):
         if not self.auto:
             self.follow=valid(self.header.get()) and self.start.get()==str(int(self.header.get())+1)
-            self.invalidate()
+            self.refresh()
 
     def choose(self):
         directory=self.folder/'样本' if not self.path and (self.folder/'样本').is_dir() else self.folder
@@ -214,80 +244,187 @@ class App:
             self.select(Path(value))
 
     def select(self,path):
-        if self.delay is not None:
-            self.root.after_cancel(self.delay)
-            self.delay=None
-        self.path,self.plan,self.out=path,None,None
+        if self.busy:
+            return
+        self.path=path
+        self.sheetbar.pack_forget()
+        self.sheet.set('')
+        self.invalidate()
         self.relay.set(False)
         self.relay_row.set('')
         self.toggle_relay()
         self.output_format.set(path.suffix.lower())
-        self.revision+=1
         self.folder=path.parent
         self.secondary.pack_forget()
         self.filename.config(text=path.name if len(path.name)<34 else path.name[:14]+'…'+path.name[-16:])
-        self.sheetbar.pack_forget()
-        self.sheet.set('')
-        self.show('正在读取工作表…','')
-        self.launch('sheets',engine.filesheets,path)
 
     def show(self,title,detail,error=False,ready=False):
         self.status.configure(text=title,fg=RED if error else ACCENT)
-        self.detail.configure(text=detail,height=0 if error or ready else 3)
+        self.detail.configure(text=detail,height=0 if error or ready or self.busy else 2)
         self.action.configure(text='开始拆分',command=self.start_cmd,state='normal' if ready and not self.busy else 'disabled')
 
-    def invalidate(self,*_):
-        if not self.path or not self.sheet.get():
-            return
-        self.revision+=1
-        self.plan=self.out=None
-        self.secondary.pack_forget()
+    def keep_visible(self,event):
+        if event.widget is self.root:
+            bottom=self.root.winfo_screenheight()-65
+            if self.root.winfo_rooty()+event.height>bottom and self.root.winfo_y()>0:
+                self.root.geometry(f'+{max(0,self.root.winfo_x())}+{max(0,bottom-event.height-36)}')
+
+    def stop_lookup(self):
         if self.delay is not None:
             self.root.after_cancel(self.delay)
-        self.show('正在核对行号…','')
-        self.delay=self.root.after(320,self.inspect)
+            self.delay=None
+        self.lookup_stop.set()
+        self.request=()
 
-    def inspect(self):
+    def reset_source(self):
+        self.revision+=1
+        self.reader_stop.set()
+        self.stop_lookup()
+        self.index=self.pending=self.plan=self.digest=self.out=None
+        self.prefix=()
+        self.extra.clear()
+        self.reading=False
+        self.secondary.pack_forget()
+        self.cancel_read.pack_forget()
+        self.activity.stop()
+        self.activity.pack_forget()
+        for key,value in self.samples:
+            value.config(text='—')
+        self.summary.config(text='跳过空白行，计入隐藏明细。每份保留明细之前的内容。')
+
+    def cancel_scan(self,reason=None):
+        self.reset_source()
+        self.show('读取已停止' if reason else '已取消读取',reason or '未生成文件。可以重新读取或选择其他文件。',True)
+        self.action.config(text='重新读取',command=self.invalidate,state='normal')
+
+    def invalidate(self):
+        if not self.path or self.busy:
+            return
+        self.reset_source()
+        self.reader_stop=threading.Event()
+        self.started=monotonic()
+        self.scanned=0
+        self.reading=True
+        self.phase='正在读取工作表'
+        self.refresh()
+        self.activity.pack(fill='x',before=self.detail,pady=(5,2))
+        self.activity.start(35)
+        self.cancel_read.pack(side='left')
+        revision=self.revision
+        def notify(key,value):
+            self.events.put((revision,key,value))
+        self.launch('index',engine.scan_source,self.path,self.sheet.get() or None,
+                    notify=notify,cancelled=self.reader_stop.is_set)
+
+    def progress_text(self):
+        self.last_tick=monotonic()
+        count=f'已读至原表第 {self.scanned:,} 行　' if self.scanned else ''
+        self.show(self.phase+'…',f'{count}已用 {int(self.last_tick-self.started)} 秒\n可继续调整设置，检查完成后即可拆分。')
+
+    def sample_row(self,n):
+        if n is None:
+            return None
+        if n<=len(self.prefix):
+            return self.prefix[n-1]
+        if self.index and (n>self.index.last or self.index.csv_data):
+            return self.index.lookup([n])[n]
+        return self.extra.get(n)
+
+    def fetch_rows(self):
         self.delay=None
-        if not self.sheet.get():
-            return
-        h,s=self.header.get(),self.start.get()
-        if not valid(h) or not valid(s) or not int(h)<int(s)<=1048576:
-            self.show('请核对行号','表头行和明细起始行应为正整数，明细起始行须在表头之后。',True)
-            return
-        self.launch('inspect',engine.inspect_source,self.path,self.sheet.get(),int(h),int(s))
+        request=self.request
+        token=self.lookup_stop
+        path,sheet,digest=self.path,self.sheet.get(),self.digest
+        def read():
+            try:
+                return token,lookup_excel(path,sheet,digest,request,token.is_set),None
+            except Exception as exc:
+                return token,None,nice_error(exc)
+        self.launch('lookup',read)
+
+    def render_rows(self):
+        numbers=[]
+        for var in (self.header,self.start):
+            raw=var.get()
+            numbers.append(int(raw) if valid(raw) and int(raw)<=1048576 else None)
+        h,s=numbers
+        missing=tuple(n for n in numbers if n and n>engine.PREVIEW_ROWS and self.digest
+                      and self.sample_row(n) is None)
+        if missing!=self.request:
+            self.stop_lookup()
+            if missing:
+                self.request=missing
+                self.lookup_stop=threading.Event()
+                self.delay=self.root.after(220,self.fetch_rows)
+        values=[self.sample_row(n) for n in numbers]
+        for i,(key,display) in enumerate(self.samples):
+            n,row=numbers[i],values[i]
+            title='表头' if i==0 else '起始'
+            key.config(text=f'{title} · 第 {n} 行' if n else title)
+            if not n:
+                text='请输入有效行号'
+            elif row is None:
+                text='正在读取该行…'
+            elif self.index and n>self.index.last:
+                text='已超出原表范围'
+            elif not engine.core._has_data(row):
+                text='该行为空，请调整表头' if i==0 else '该行为空，统计时跳过'
+            else:
+                text=sample_text(row)
+                width=display.winfo_width()
+                if width>30:
+                    font=tkfont.Font(font=display.cget('font'))
+                    if font.measure(text)>width:
+                        while text and font.measure(text+'…')>width:
+                            text=text[:-1]
+                        text+='…'
+            display.config(text=text)
+        if not h or not s or h>=s:
+            summary='行号应为正整数，明细起始行须在表头之后。'
+        else:
+            keep='第 1 行' if s==2 else f'第 1 至 {s-1} 行'
+            summary=f'每份保留{keep}。跳过空白行，计入隐藏明细。'
+        self.summary.config(text=summary)
+        return h,s,values
 
     def refresh(self,*_):
-        if not self.plan or self.busy:
+        if self.busy or not (self.reading or self.index):
             return
-        self.out=None
+        self.plan=self.pending=self.out=None
         self.secondary.pack_forget()
+        h,s,values=self.render_rows()
+        if self.reading:
+            self.progress_text()
+            return
+        if not h or not s or h>=s:
+            self.show('请核对行号','明细起始行须在表头之后，行号范围为 1 至 1048576。',True)
+            return
+        if None in values:
+            self.show('正在读取指定行…','完整统计已保留，可以继续修改行号。')
+            return
         if not valid(self.limit.get()):
             self.show('请填写每份明细条数','请输入大于 0 的整数。',True)
             return
         n=int(self.limit.get())
-        plan=self.plan
-        if self.relay.get():
-            if not valid(self.relay_row.get()):
-                self.show('请填写接力行号','按原表行号填写，不是文件名中的明细序号。',True)
-                return
-            try:
+        try:
+            plan=self.index.plan(h,s,values[0])
+            if self.relay.get():
+                if not valid(self.relay_row.get()):
+                    self.show('请填写接力行号','请按原表行号填写，文件名中的数字是明细序号。',True)
+                    return
                 plan=plan.resume_at(int(self.relay_row.get()))
-            except engine.InputError as exc:
-                self.show('请核对接力行号',str(exc),True)
-                return
-        self.pending=plan
+        except engine.InputError as exc:
+            self.show('请核对行号',str(exc),True)
+            return
+        self.pending=self.plan=plan
         count=plan.remaining
         size=(count+n-1)//n
         last=(count-1)%n+1
-        h='、'.join(str(v).strip() for v in self.plan.fields if v not in ('',None)).replace('\n',' ')
-        h=h[:30]+('…' if len(h)>30 else '')
-        prefix = '保留第 1 行' if self.plan.start==2 else f'保留第 1 至 {self.plan.start-1} 行'
-        first = next(plan.batches(n,self.output_format.get()))[0]
-        if self.relay.get():
-            prefix+=f'，跳过 {plan.offset:,} 条，从原表第 {plan.records[plan.offset]} 行继续'
+        first=next(plan.batches(n,self.output_format.get()))[0]
+        start=plan.records[plan.offset]
+        actual=f'跳过 {plan.offset:,} 条，从原表第 {start} 行接力' if self.relay.get() else f'首条明细在原表第 {start} 行'
         self.show(f'{count:,} 条待拆    →    {size:,} 份    ·    最后一份 {last:,} 条',
-                  f'字段　{h}\n首份　{first}\n{prefix}。结果另存，原文件不变。',ready=True)
+                  f'{actual}。结果另存，原文件不变。\n首份　{first}',ready=True)
 
     def launch(self,key,fn,*args,**kwargs):
         rev=self.revision
@@ -307,7 +444,7 @@ class App:
         self.combo.config(state='disabled' if flag else 'readonly')
 
     def run(self):
-        if not self.plan or self.busy:
+        if not self.pending or self.busy or self.reading or self.pending.sheet!=self.sheet.get():
             return
         n=int(self.limit.get())
         count=(self.pending.remaining-1)//n+1
@@ -352,6 +489,8 @@ class App:
         if self.busy:
             self.aux()
         else:
+            self.reader_stop.set()
+            self.stop_lookup()
             self.root.destroy()
 
     def continue_from(self,row):
@@ -424,14 +563,58 @@ class App:
             if rev!=self.revision:
                 continue
             if key=='sheets':
-                self.combo.config(values=value)
-                self.sheet.set(value[0])
-                if len(value)>1:
-                    self.sheetbar.pack(fill='x',before=self.line,pady=(10,0))
-                self.invalidate()
-            elif key=='inspect':
-                self.plan=value
+                names,selected=value
+                self.combo.config(values=names)
+                self.sheet.set(selected)
+                if len(names)>1:
+                    self.sheetbar.pack(fill='x',before=self.line,pady=(7,0))
+                else:
+                    self.sheetbar.pack_forget()
+                self.phase='正在读取行预览'
                 self.refresh()
+            elif key=='identity':
+                self.digest=value
+            elif key=='encoding':
+                self.prefix=()
+                self.scanned=0
+                self.phase='正在重新识别 CSV 编码'
+                self.refresh()
+            elif key=='preview':
+                self.prefix=value
+                self.phase='正在统计明细，跳过空白行'
+                self.refresh()
+            elif key=='progress':
+                self.scanned=value
+                self.progress_text()
+            elif key in ('checks','fingerprint'):
+                self.phase='正在检查工作簿中的特殊对象' if key=='checks' else '正在确认原文件未被修改'
+                self.progress_text()
+            elif key=='index':
+                self.reading=False
+                self.activity.stop()
+                self.activity.pack_forget()
+                self.cancel_read.pack_forget()
+                self.index=value
+                self.prefix=value.preview
+                self.refresh()
+            elif key=='lookup':
+                token,rows,error=value
+                if token is not self.lookup_stop or token.is_set():
+                    continue
+                if error:
+                    self.cancel_scan(error)
+                    continue
+                self.extra.update(rows)
+                while len(self.extra)>16:
+                    oldest=next(n for n in self.extra if str(n) not in (self.header.get(),self.start.get()))
+                    del self.extra[oldest]
+                self.stop_lookup()
+                self.refresh()
+            elif key=='values' and not self.stop.is_set():
+                self.show('正在准备文本数据…','正在读取原表的值和已保存的公式结果。')
+            elif key=='verify' and not self.stop.is_set():
+                i,total,name=value
+                self.show(f'正在读回核对    {i} / {total}',f'{name}\n核对通过后才会放入结果文件夹。')
             elif key=='folder':
                 self.out=value
                 self.open_button.pack(side='left')
@@ -439,14 +622,14 @@ class App:
                 self.show('文件暂时被占用，正在自动重试…',f'{value}遇到占用，最多等待约 10 秒。已交付文件不受影响。')
             elif key=='step' and not self.stop.is_set():
                 i,total,name=value
-                self.show(f'正在拆分和核对    {i} / {total}',f'{name}\n已交付 {i-1} 份。结果文件夹中的正式文件可提前使用。')
+                self.show(f'正在写入    {i} / {total}',f'{name}\n已交付 {i-1} 份。结果文件夹中的正式文件可提前使用。')
             elif key in ('error','done'):
                 was_busy=self.busy
                 self.lock(False)
                 self.open_button.pack_forget()
                 self.secondary.pack_forget()
                 if not was_busy:
-                    self.show('请检查文件或设置',value,True)
+                    self.cancel_scan(value)
                     continue
                 receipt=self.delivery
                 self.out=receipt.folder if receipt.parts else None
@@ -460,7 +643,20 @@ class App:
                     self.show('拆分完成',detail,ready=True)
                 else:
                     self.interrupted(value)
+        if self.reading and monotonic()-self.last_tick>=0.5:
+            self.progress_text()
         self.root.after(75,self.poll)
+
+
+def sample_text(row):
+    if not engine.core._has_data(row[:5]):
+        offset=next(i for i,v in enumerate(row) if engine.core._has_data((v,)))
+        return get_column_letter(offset+1)+' 列起  '+sample_text(row[offset:])
+    parts=[]
+    for value in row[:5]:
+        text=' '.join(str(value).split()) if value is not None else ''
+        parts.append((text[:10]+'…' if len(text)>11 else text) or '—')
+    return '  |  '.join(parts)+('  …' if len(row)>5 else '')
 
 
 def label(parent,text,size,bold=False,color=INK):

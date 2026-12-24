@@ -41,6 +41,78 @@ class BatchTests(TestCase):
         self.addCleanup(wb.close)
         return wb.active
 
+    def test_preview_is_early_and_reusable(self):
+        self.source([['标题'],[],['ID','姓名'],['示例'],['001','张三']]+[[i] for i in range(110)])
+        events=[]
+        index=tool.scan_source(self.file,notify=lambda key,value: events.append((key,value)))
+        preview=dict(events)['preview']
+        self.assertEqual((len(preview),preview[2],preview[4]),(100,('ID','姓名'),('001','张三')))
+        self.assertLess([k for k,v in events].index('preview'),[k for k,v in events].index('checks'))
+        with patch('openpyxl.load_workbook',side_effect=AssertionError('重复打开')):
+            self.assertEqual(index.plan(3,5).records,tuple(range(5,116)))
+            self.assertEqual(index.plan(1,2).records[0],3)
+            with self.assertRaises(tool.InputError):
+                index.plan(2,3)
+
+    def test_index_far_rows(self):
+        self.source([['标题']]+[[]]*99+[['ID'],['  '],[0],[False],['=1+1'],[None,'末列']])
+        index=tool.scan_source(self.file)
+        self.assertEqual(index.plan(101,102).records,(103,104,105,106))
+        self.assertEqual(index.lookup([101,105,106,120]),{101:('ID',),105:('=1+1',),106:(None,'末列'),120:()})
+        self.source([['changed'],[1]])
+        with self.assertRaisesRegex(tool.InputError,'变化'):
+            index.lookup([101])
+
+    def test_cancel_during_preview(self):
+        self.source([['ID']]+[[i] for i in range(150)])
+        events=[]
+        with self.assertRaisesRegex(tool.InputError,'取消'):
+            tool.scan_source(self.file,notify=lambda k,v:events.append(k),cancelled=lambda:'preview' in events)
+        self.assertNotIn('checks',events)
+
+    def test_scan_late_csv_encoding_fallback_and_quoted_rows(self):
+        src=self.dir/'分店.csv'
+        src.write_text('ID,shop\n'+('0001,'+'a'*80+'\n')*180+'0002,"广州\n一店"\n',
+                       encoding='gb18030',newline='')
+        keys=[]
+        index=tool.scan_source(src,notify=lambda k,v:keys.append(k))
+        self.assertIn('encoding',keys)
+        self.assertEqual(index.plan(1,2).remaining,181)
+        self.assertEqual(index.lookup([182])[182],('0002','广州\n一店'))
+
+    def test_scan_checks_source_after_preview(self):
+        self.source([['ID'],[1]])
+        def change(key,value):
+            if key=='fingerprint':
+                self.source([['ID'],[9]])
+        with self.assertRaisesRegex(tool.InputError,'变化'):
+            tool.scan_source(self.file,notify=change)
+
+    def test_reject_object_marker_crossing_stream_block(self):
+        self.source([['ID'],[1]])
+        with ZipFile(self.file,'a') as z:
+            z.writestr('xl/drawings/test.vml',b' '*(1024*1024-7)+b'ObjectType="CheckBox"')
+        with self.assertRaisesRegex(tool.InputError,'控件'):
+            tool.scan_source(self.file)
+
+    def test_scan_late_values_match_standard_reader(self):
+        def setup(ws):
+            ws.row_dimensions[104].hidden=True
+            ws['M212'].number_format='0'
+            ws['AA260']=False
+        self.source([['ID']]+[[i] for i in range(99)]+
+                    [[None,None,0],['\t'],[None,'=1+1'],[False],['',None,'x'],[datetime(2026,1,5)]],setup)
+        index=tool.scan_source(self.file)
+        wb=load_workbook(self.file,read_only=True)
+        try:
+            ws=wb.active
+            ws.reset_dimensions()
+            ref={n:tuple(r) for n,r in enumerate(ws.values,1)}
+            self.assertEqual(index.nonempty,tuple(n for n,r in ref.items() if tool.core._has_data(r)))
+            self.assertEqual(index.lookup([101,103,106,260]),{n:ref[n] for n in [101,103,106,260]})
+        finally:
+            wb.close()
+
     def test_exact_and_duplicate_names(self):
         self.source([['ID']]+[[v] for v in ['001','002','002','004']])
         raw=self.file.read_bytes()

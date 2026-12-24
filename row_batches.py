@@ -1,8 +1,6 @@
 """按明细条数分批。每份核对后独立交付，交付后不再访问。"""
-from bisect import bisect_left
 from dataclasses import dataclass, replace
 from datetime import datetime, time
-from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
 import csv
@@ -15,119 +13,10 @@ import openpyxl
 from excel_combiner import split_core as core
 from excel_combiner.errors import InputError, ProcessingError
 
-VERSION = "1.0.5"
-TEXT_OUTPUTS = {'.csv': ('utf-8-sig', 'excel'), '.txt': ('utf-16-le', 'excel-tab')}
+from source_reader import (Plan, csv_rows, filesheets, fingerprint, inspect_source,
+                           scan_source, PREVIEW_ROWS, TEXT_OUTPUTS)
 
-
-@dataclass(frozen=True)
-class Plan:
-    source: Path
-    sheet: str
-    header: int
-    start: int
-    records: tuple
-    fields: tuple
-    digest: bytes
-    csv_data: tuple = ()
-    offset: int = 0
-
-    def resume_at(self, row):
-        if type(row) is not int or row < self.start:
-            raise InputError(f'接力行不能早于明细起始行（第 {self.start} 行）。')
-        offset = bisect_left(self.records, row)
-        if offset == len(self.records):
-            raise InputError(f'第 {row} 行起没有明细。最后一条在第 {self.records[-1]} 行。')
-        return replace(self, offset=offset)
-
-    @property
-    def remaining(self):
-        return len(self.records) - self.offset
-
-    def batches(self, limit, output_format=None):
-        if type(limit) is not int or limit < 1:
-            raise InputError("每份明细条数应为正整数。")
-        suffix = output_format or self.source.suffix.lower()
-        if suffix != '.xlsx' and suffix not in TEXT_OUTPUTS:
-            raise InputError("保存格式请选择 Excel、CSV 或 Unicode 文本。")
-        starts = range(self.offset, len(self.records), limit)
-        first = self.offset // limit + 1
-        digits = max(2, len(str(first + len(starts) - 1)))
-        for part, i in enumerate(starts, first):
-            group = self.records[i:i + limit]
-            yield f"{self.source.stem}_{part:0{digits}d}_{i + 1}-{i + len(group)}{suffix}", group
-
-
-def fingerprint(path):
-    h = sha256()
-    with open(path, 'rb') as f:
-        for block in iter(lambda: f.read(1024 * 1024), b''):
-            h.update(block)
-    return h.digest()
-
-
-def csv_rows(path):
-    for enc in ('utf-8-sig', 'gb18030'):
-        try:
-            with path.open('r', encoding=enc, newline='') as f:
-                return tuple(tuple(row) for row in csv.reader(f, strict=True))
-        except UnicodeDecodeError:
-            continue
-    raise InputError('无法识别 CSV 编码，请另存为 UTF-8。')
-
-
-def filesheets(path):
-    path = Path(path)
-    if path.suffix.lower() not in ('.xlsx', '.csv'):
-        raise InputError("请选择 .xlsx 或 .csv 文件。含宏工作簿不支持拆分。")
-    if path.suffix.lower() == '.csv':
-        return ['CSV']
-    wb = openpyxl.load_workbook(path, read_only=True, keep_links=False)
-    try:
-        if wb.security and (wb.security.lockStructure or wb.security.lockWindows):
-            raise InputError("工作簿已保护，请在有权限的副本上解除保护后再试。")
-        names = [s.title for s in wb.worksheets if s.sheet_state == 'visible']
-        if not names:
-            raise InputError('没有可用的可见工作表。')
-        return names
-    finally:
-        wb.close()
-
-
-def inspect_source(path, sheet, header, start):
-    path = Path(path).absolute()
-    if type(header) is not int or type(start) is not int or not 1 <= header < start <= 1048576:
-        raise InputError('表头行须为正整数，明细起始行须在表头行之后。')
-    digest = fingerprint(path)
-    if sheet not in filesheets(path):
-        raise InputError("未找到选中的工作表，请重新选文件。")
-    data = ()
-    if path.suffix.lower() == '.csv':
-        data = csv_rows(path)
-        fields = data[header - 1] if header <= len(data) else ()
-        records = tuple(i for i, row in enumerate(data, 1) if i >= start and core._has_data(row))
-    else:
-        core.validate_split_source(path)
-        wb = openpyxl.load_workbook(path, read_only=True, keep_links=False)
-        try:
-            ws = wb[sheet]
-            ws.reset_dimensions()
-            fields = ()
-            found = []
-            for i, row in enumerate(ws.iter_rows(min_row=1, min_col=1, values_only=True), 1):
-                if i == header:
-                    fields = row
-                if i >= start and core._has_data(row):
-                    found.append(i)
-            records = tuple(found)
-        finally:
-            wb.close()
-    if not core._has_data(fields):
-        raise InputError(f'第 {header} 行没有表头，请核对行号。')
-    if not records:
-        raise InputError(f'从第 {start} 行起未找到明细，请核对工作表和行号。')
-    if fingerprint(path) != digest:
-        raise InputError("读取期间原文件发生变化，请重新选择。")
-    return Plan(path, sheet, header, start, records, tuple(fields), digest, data)
+VERSION = "1.0.6"
 
 
 def same(a, b):
@@ -372,6 +261,7 @@ def split(plan, limit, progress=lambda *args: None, cancelled=lambda: False,
             work = Path(tempfile.mkdtemp(prefix='.分批-', dir=relay_folder))
         notify('folder', receipt.folder)
         if output_format in TEXT_OUTPUTS and not plan.csv_data:
+            notify('values', None)
             plan = replace(plan, csv_data=excel_values(source, plan))
         for index, (name, rows) in enumerate(plan.batches(limit, output_format), 1):
             check_cancelled(cancelled)
@@ -394,6 +284,7 @@ def split(plan, limit, progress=lambda *args: None, cancelled=lambda: False,
                     verify_text(temp, expected)
                 return before
 
+            notify('verify', (index, total, name))
             verified = retry_io(validate, cancelled, notify, '读取核对')
             del expected
 
