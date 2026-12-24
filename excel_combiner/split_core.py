@@ -535,7 +535,7 @@ def split_dependency_targets(rows, preview, indexed, *, keep_split_column=False)
     return tuple(result)
 
 
-def _check_unsupported_package_features(source):
+def _check_unsupported_package_features(source, cancelled=lambda: False):
     """Stop before openpyxl can silently discard controls, shapes, OLE or VBA."""
     if source.suffix.lower() == '.xlsm':
         raise InputError('宏工作簿暂不支持拆分；为避免静默丢失 VBA，已停止处理')
@@ -558,27 +558,33 @@ def _check_unsupported_package_features(source):
             if any(any(name.startswith(prefix) for prefix in unsupported_paths)
                    for name in lowered):
                 raise InputError('工作簿包含宏按钮、复选框、OLE 或富数据控件；当前版本无法可靠保留，已停止拆分')
+            markers = (b'/control', b'/oleobject', b'objecttype="button"',
+                       b'objecttype="checkbox"', b'<xdr:sp>', b'<xdr:grpsp>')
+            overlap = max(map(len, markers)) - 1
             for name in names:
                 lower_name = name.lower()
                 if not lower_name.endswith(('.xml', '.rels', '.vml')):
                     continue
-                data = archive.read(name)
-                lower_data = data.lower()
-                if (b'/control' in lower_data or b'/oleobject' in lower_data or
-                        b'objecttype="button"' in lower_data or
-                        b'objecttype="checkbox"' in lower_data or
-                        b'<xdr:sp>' in lower_data or b'<xdr:grpsp>' in lower_data):
-                    raise InputError('工作簿包含当前版本不能可靠保留的按钮、控件或形状；已停止拆分')
+                # Keep enough overlap to catch a marker split between blocks.
+                tail = b''
+                with archive.open(name) as stream:
+                    while block := stream.read(1024 * 1024):
+                        if cancelled():
+                            raise InputError('已取消读取。')
+                        data = tail + block.lower()
+                        if any(marker in data for marker in markers):
+                            raise InputError('工作簿包含当前版本不能可靠保留的按钮、控件或形状；已停止拆分')
+                        tail = data[-overlap:]
     except zipfile.BadZipFile as exc:
         raise InputError('Excel 文件结构无效: %s' % exc)
 
 
-def validate_split_source(filepath):
+def validate_split_source(filepath, cancelled=lambda: False):
     source = Path(filepath)
     if not source.is_file():
         raise InputError('输入文件不存在: %s' % source)
     try:
-        _check_unsupported_package_features(source)
+        _check_unsupported_package_features(source, cancelled)
     except OSError as exc:
         raise ProcessingError(file_failure('读取', source.name, exc)) from exc
 
